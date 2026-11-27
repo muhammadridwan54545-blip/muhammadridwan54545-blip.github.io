@@ -11,6 +11,6 @@ Dua orang main bareng dari HP masing-masing: kartu pertanyaan muncul di dua HP s
 - Skip maks 3x per sesi
 - Desain hijau sage, mobile-first
 
-Live: https://wanktcloud.me/ayo-bercerita/ (juga https://muhammadridwan54545-blip.github.io/ayo-bercerita/)
+Live: https://muhammadridwan54545-blip.github.io/ayo-bercerita/
 
 Sync real-time via PeerJS (0.peerjs.com). Dibangun dari PRD hasil interview, 27 November 2026.
