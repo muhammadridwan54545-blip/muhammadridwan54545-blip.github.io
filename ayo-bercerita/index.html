@@ -444,7 +444,11 @@
         answers: { host: null, guest: null },
         phase: "answering", /* answering | revealed | talking | talked */
         votes: null,
+        myAnswer: null, /* jawaban yang sudah kukirim di kartu ini (buat kirim ulang kalau hilang) */
+        myVote: null, /* vote yang sudah kupencet di kartu ini (buat kirim ulang kalau hilang) */
+        waitingSince: 0, /* kapan terakhir aku kirim jawaban/vote dan masih nunggu pasangan */
         rounds: [],
+        roundRecorded: false, /* ronde kartu ini sudah dicatat di recap atau belum */
         sessions: [], /* recap tersimpan selama halaman ini terbuka */
         currentSession: null
       };
@@ -663,24 +667,74 @@
             beginGame();
             break;
           case "answer":
+            if (msg.idx !== undefined && msg.idx !== S.idx) return; /* jawaban kartu lama, abaikan */
             S.answers[peerKey()] = msg.text;
-            maybeReveal(); renderGame();
+            maybeReveal(); renderGame(); broadcastState();
             break;
           case "vote": /* → host */
             if (S.role !== "host") return;
+            if (msg.idx !== undefined && msg.idx !== S.idx) return; /* vote kartu lama, abaikan */
             S.votes[msg.kind][peerKey()] = true;
-            evaluateVotes(); broadcastVotes(); renderGame();
+            evaluateVotes(); broadcastVotes(); broadcastState(); renderGame();
             break;
           case "voteState":
-            S.votes = msg.votes; renderGame();
+            if (msg.idx !== undefined) {
+              if (msg.idx > S.idx) {
+                /* host sudah pindah kartu tapi pesan advance-nya hilang di jalan — ikut pindah */
+                S.idx = msg.idx; resetRound();
+              } else if (msg.idx < S.idx) return; /* snapshot kartu lama, abaikan */
+            }
+            if (typeof msg.skipsLeft === "number") S.skipsLeft = msg.skipsLeft;
+            /* gabung (OR), jangan timpa mentah-mentah: vote-ku yang sudah kupencet tidak boleh hilang */
+            var inc = msg.votes || {};
+            ["talked", "next", "skip"].forEach(function (k) {
+              if (!inc[k]) return;
+              ["host", "guest"].forEach(function (r) { if (inc[k][r]) S.votes[k][r] = true; });
+            });
+            renderGame();
             break;
           case "advance":
             S.idx = msg.idx; S.skipsLeft = msg.skipsLeft;
             resetRound(); renderGame();
             break;
           case "talked":
-            if (S.phase === "talking") { S.phase = "talked"; recordRound(); }
+            if (msg.idx !== undefined && msg.idx !== S.idx) return; /* kabar kartu lama, abaikan */
+            if (S.phase === "talking") { S.phase = "talked"; recordRound(); S.waitingSince = 0; }
             renderGame();
+            break;
+          case "syncReq": /* guest minta state terbaru → host kirim snapshot lengkap */
+            if (S.role !== "host") return;
+            broadcastState();
+            break;
+          case "sync": /* snapshot lengkap dari host — host adalah sumber kebenaran */
+            if (S.role !== "guest") return;
+            if (typeof msg.idx !== "number") return;
+            if (msg.finished) { finalizeSession(); return; }
+            var moved = (msg.idx !== S.idx);
+            S.idx = msg.idx;
+            if (typeof msg.skipsLeft === "number") S.skipsLeft = msg.skipsLeft;
+            if (msg.phase) S.phase = msg.phase;
+            if (msg.answers) S.answers = msg.answers;
+            if (msg.votes) S.votes = msg.votes;
+            if (moved) { S.myAnswer = null; S.myVote = null; S.waitingSince = 0; }
+            /* kalau snapshot bilang ronde ini sudah selesai (reveal/talked), catat ke recap */
+            if (S.phase === "revealed" || S.phase === "talked") recordRound();
+            /* jawaban/vote-ku yang ternyata belum sampai ke host, kirim ulang sekali */
+            if (S.phase === "answering" && S.myAnswer !== null && S.answers[myKey()] === null) {
+              S.answers[myKey()] = S.myAnswer;
+              send({ t: "answer", text: S.myAnswer, idx: S.idx });
+              maybeReveal();
+            }
+            if (S.myVote && S.votes[S.myVote] && !S.votes[S.myVote][myKey()]) {
+              S.votes[S.myVote][myKey()] = true;
+              send({ t: "vote", kind: S.myVote, idx: S.idx });
+            }
+            renderGame();
+            break;
+          case "ping":
+            send({ t: "pong" });
+            break;
+          case "pong":
             break;
           case "end":
             finalizeSession();
@@ -688,7 +742,19 @@
         }
       }
       function broadcastCustom() { send({ t: "customSync", list: S.customCards }); }
-      function broadcastVotes() { send({ t: "voteState", votes: S.votes }); }
+      function broadcastVotes() { send({ t: "voteState", votes: S.votes, idx: S.idx, skipsLeft: S.skipsLeft }); }
+      /* snapshot lengkap state game dari host — dipakai buat sinkron ulang kalau ada pesan yang hilang */
+      function broadcastState() {
+        if (S.role !== "host") return;
+        send({ t: "sync", idx: S.idx, phase: S.phase, answers: S.answers, votes: S.votes, skipsLeft: S.skipsLeft, finished: S.finished });
+      }
+      function requestResync() {
+        var b = $("btn-resync");
+        if (b) b.textContent = "Menyinkronkan…";
+        if (S.role === "host") broadcastState();
+        else send({ t: "syncReq" });
+        S.waitingSince = Date.now();
+      }
 
       /* ================= LOBBY ================= */
       function enterLobby() {
@@ -818,6 +884,7 @@
       function resetRound() {
         S.answers = { host: null, guest: null };
         S.votes = freshVotes();
+        S.myAnswer = null; S.myVote = null; S.waitingSince = 0; S.roundRecorded = false;
         S.phase = S.settings.mode === "ketik" ? "answering" : "talking";
       }
       function currentCard() { return S.deck[S.idx]; }
@@ -827,6 +894,8 @@
         return "Level " + c.l + " · " + LEVEL_NAMES[c.l];
       }
       function recordRound() {
+        if (S.roundRecorded) return; /* catat sekali saja per kartu, dari jalur mana pun */
+        S.roundRecorded = true;
         var c = currentCard();
         S.rounds.push({
           q: c.q, l: c.l,
@@ -836,6 +905,7 @@
       function maybeReveal() {
         if (S.phase === "answering" && S.answers.host !== null && S.answers.guest !== null) {
           S.phase = "revealed";
+          S.waitingSince = 0;
           recordRound();
         }
       }
@@ -845,7 +915,8 @@
         var text = ta.value.trim();
         if (!text) { ta.focus(); return; }
         S.answers[myKey()] = text;
-        send({ t: "answer", text: text });
+        S.myAnswer = text; S.waitingSince = Date.now();
+        send({ t: "answer", text: text, idx: S.idx });
         maybeReveal();
         renderGame();
       }
@@ -853,17 +924,18 @@
       function castVote(kind) {
         if (S.votes[kind][myKey()]) return;
         S.votes[kind][myKey()] = true;
-        if (S.role === "host") { evaluateVotes(); broadcastVotes(); }
-        else { send({ t: "vote", kind: kind }); }
+        S.myVote = kind; S.waitingSince = Date.now();
+        if (S.role === "host") { evaluateVotes(); broadcastVotes(); broadcastState(); }
+        else { send({ t: "vote", kind: kind, idx: S.idx }); }
         renderGame();
       }
       function evaluateVotes() {
         if (S.role !== "host") return;
         var v = S.votes;
         if (S.phase === "talking" && v.talked.host && v.talked.guest) {
-          S.phase = "talked"; recordRound();
-          send({ t: "talked" });
-          S.votes = freshVotes(); broadcastVotes();
+          S.phase = "talked"; S.waitingSince = 0; recordRound();
+          send({ t: "talked", idx: S.idx });
+          S.votes = freshVotes(); broadcastVotes(); broadcastState();
           return;
         }
         if ((S.phase === "revealed" || S.phase === "talked") && v.next.host && v.next.guest) {
@@ -881,11 +953,13 @@
         if (S.idx >= S.deck.length - 1) {
           send({ t: "end" });
           finalizeSession();
+          broadcastState();
           return;
         }
         S.idx++;
         send({ t: "advance", idx: S.idx, skipsLeft: S.skipsLeft });
         resetRound();
+        broadcastState();
       }
 
       function voteButton(kind, label, primary) {
@@ -957,6 +1031,12 @@
         if ((S.phase === "answering" || S.phase === "talking") && S.skipsLeft > 0) {
           vz.innerHTML += voteButton("skip", "Skip Kartu Ini", false);
         }
+        /* tombol sinkron ulang: muncul kalau aku sudah jawab/vote tapi masih nunggu pasangan */
+        var iVoted = S.votes.next[myKey()] || S.votes.skip[myKey()] || S.votes.talked[myKey()];
+        if ((S.phase === "answering" && myAns !== null) || iVoted) {
+          vz.innerHTML += "<button class='btn btn-ghost btn-small' id='btn-resync'>Sinkron ulang</button>" +
+            "<p class='vote-hint'>Kalau layarnya stuck saling nunggu, pencet tombol ini — HP kalian disamain lagi.</p>";
+        }
         $("skip-info").textContent = "Sisa skip sesi ini: " + S.skipsLeft + " dari 3" +
           ((S.phase === "answering" || S.phase === "talking") ? " · skip juga butuh persetujuan berdua" : "");
 
@@ -964,6 +1044,8 @@
         for (var i = 0; i < vbtns.length; i++) {
           vbtns[i].addEventListener("click", function () { castVote(this.getAttribute("data-vote")); });
         }
+        var resyncBtn = $("btn-resync");
+        if (resyncBtn) resyncBtn.addEventListener("click", requestResync);
       }
 
       /* ================= RECAP ================= */
@@ -1109,6 +1191,22 @@
       $("btn-again").addEventListener("click", resetAll);
       $("btn-overlay-home").addEventListener("click", resetAll);
       $("btn-overlay-recap").addEventListener("click", function () { finalizeSession(); });
+
+      /* detak jantung + sinkron otomatis: host siaran state lengkap tiap 5 detik,
+         dan kalau ada yang nunggu lebih dari 10 detik, otomatis minta sinkron ulang */
+      setInterval(function () {
+        if (!S.connected || !S.conn || !S.conn.open) return;
+        var inGame = $("scr-game").classList.contains("active");
+        var inLobby = $("scr-lobby").classList.contains("active");
+        if (!inGame && !inLobby) return;
+        send({ t: "ping" });
+        if (inGame && S.role === "host") broadcastState();
+        if (inGame && S.waitingSince && Date.now() - S.waitingSince > 10000) {
+          if (S.role === "guest") send({ t: "syncReq" });
+          else broadcastState();
+          S.waitingSince = Date.now();
+        }
+      }, 5000);
 
       /* Link invite: ?room=KODE → kode langsung terisi */
       (function () {
